@@ -248,13 +248,13 @@ mixin FullLifeCycleMixin on FullLifeCycleController {
   @override
   void onInit() {
     super.onInit();
-    Engine.instance.addObserver(this);
+    ambiguate(Engine.instance)!.addObserver(this);
   }
 
   @mustCallSuper
   @override
   void onClose() {
-    Engine.instance.removeObserver(this);
+    ambiguate(Engine.instance)!.removeObserver(this);
     super.onClose();
   }
 
