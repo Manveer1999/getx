@@ -6,6 +6,10 @@ import 'package:flutter/material.dart';
 import '../../../get_instance/src/bindings_interface.dart';
 import '../../../get_utils/src/platform/platform.dart';
 import '../../../route_manager.dart';
+import 'on_enter.dart';
+import 'uri_utils.dart';
+import 'redirect_manager.dart';
+import 'shell_route.dart';
 
 class GetDelegate extends RouterDelegate<RouteDecoder>
     with
@@ -21,6 +25,9 @@ class GetDelegate extends RouterDelegate<RouteDecoder>
     PreventDuplicateHandlingMode preventDuplicateHandlingMode =
         PreventDuplicateHandlingMode.reorderRoutes,
     GlobalKey<NavigatorState>? navigatorKey,
+    OnEnter? onEnter,
+    int redirectLimit = 5,
+    List<ShellRouteBase>? shellRoutes,
   }) {
     return GetDelegate(
       notFoundRoute: notFoundRoute,
@@ -30,6 +37,9 @@ class GetDelegate extends RouterDelegate<RouteDecoder>
       preventDuplicateHandlingMode: preventDuplicateHandlingMode,
       pages: pages,
       navigatorKey: navigatorKey,
+      onEnter: onEnter,
+      redirectLimit: redirectLimit,
+      shellRoutes: shellRoutes,
     );
   }
 
@@ -44,6 +54,18 @@ class GetDelegate extends RouterDelegate<RouteDecoder>
 
   final Iterable<GetPage> Function(RouteDecoder currentNavStack)?
       pickPagesForRootNavigator;
+
+  /// Callback invoked before navigation to allow or block route changes.
+  final OnEnter? onEnter;
+
+  /// Manager for handling redirects with loop detection.
+  late final RedirectManager _redirectManager;
+
+  /// Shell routes for nested navigation.
+  final List<ShellRouteBase>? shellRoutes;
+
+  /// Map of shell route states.
+  final Map<ShellRouteBase, ShellRouteState> _shellStates = {};
 
   List<RouteDecoder> get activePages => _activePages;
 
@@ -90,6 +112,9 @@ class GetDelegate extends RouterDelegate<RouteDecoder>
     bool showHashOnUrl = false,
     GlobalKey<NavigatorState>? navigatorKey,
     required List<GetPage> pages,
+    this.onEnter,
+    int redirectLimit = 5,
+    this.shellRoutes,
   })  : navigatorKey = navigatorKey ?? GlobalKey<NavigatorState>(),
         notFoundRoute = notFoundRoute ??= GetPage(
           name: '/404',
@@ -98,9 +123,85 @@ class GetDelegate extends RouterDelegate<RouteDecoder>
           ),
         ) {
     if (!showHashOnUrl && GetPlatform.isWeb) setUrlStrategy();
+    _redirectManager = RedirectManager(redirectLimit: redirectLimit);
     addPages(pages);
     addPage(notFoundRoute);
+    _initializeShellRoutes();
     Get.log('GetDelegate is created !');
+  }
+
+  /// Initializes shell routes and their states.
+  void _initializeShellRoutes() {
+    if (shellRoutes == null) return;
+    for (final shellRoute in shellRoutes!) {
+      final navigatorKey =
+          shellRoute.navigatorKey ?? GlobalKey<NavigatorState>();
+      _shellStates[shellRoute] = ShellRouteState(
+        shellRoute: shellRoute,
+        navigatorKey: navigatorKey,
+      );
+    }
+  }
+
+  /// Processes the onEnter callback for navigation interception.
+  ///
+  /// Returns the [RouteDecoder] to navigate to, or null if navigation is blocked.
+  Future<RouteDecoder?> _processOnEnter(
+    BuildContext context,
+    RouteDecoder nextDecoder,
+  ) async {
+    if (onEnter == null) return nextDecoder;
+
+    try {
+      final currentDecoder = currentConfiguration;
+      final result = await onEnter!(context, currentDecoder, nextDecoder);
+
+      if (result is Allow) {
+        // Execute the then callback if provided
+        if (result.then != null) {
+          // Schedule the callback to run after navigation completes
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            result.then!();
+          });
+        }
+        return nextDecoder;
+      } else if (result is Block) {
+        // Execute the then callback if provided
+        if (result.then != null) {
+          // Schedule the callback to run instead of navigation
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            result.then!();
+          });
+        }
+        Get.log('Navigation blocked by onEnter callback');
+        return null;
+      }
+    } catch (e) {
+      Get.log('Error in onEnter callback: $e');
+      // On error, block navigation for safety
+      return null;
+    }
+
+    return nextDecoder;
+  }
+
+  /// Normalizes a location string using URI utilities.
+  String _normalizeLocation(String location) {
+    return UriUtils.parseLocation(location).toString();
+  }
+
+  /// Checks if a route matches a shell route.
+  ShellRouteBase? _findMatchingShellRoute(String routeName) {
+    if (shellRoutes == null) return null;
+
+    for (final shellRoute in shellRoutes!) {
+      for (final route in shellRoute.routes) {
+        if (route.name == routeName) {
+          return shellRoute;
+        }
+      }
+    }
+    return null;
   }
 
   Future<RouteDecoder?> runMiddleware(RouteDecoder config) async {
@@ -726,10 +827,24 @@ class GetDelegate extends RouterDelegate<RouteDecoder>
   }
 
   Future<T?> _push<T>(RouteDecoder decoder, {bool rebuildStack = true}) async {
+    // Process onEnter callback first
+    if (onEnter != null && navigatorKey.currentContext != null) {
+      final processedDecoder = await _processOnEnter(
+        navigatorKey.currentContext!,
+        decoder,
+      );
+      if (processedDecoder == null) {
+        // Navigation was blocked
+        return null;
+      }
+      decoder = processedDecoder;
+    }
+
+    // Clear redirect history for new navigation
+    _redirectManager.clearHistory();
+
     var res = await runMiddleware(decoder);
     if (res == null) return null;
-    // final res = mid ?? decoder;
-    // if (res == null) res = decoder;
 
     final preventDuplicateHandlingMode =
         res.route?.preventDuplicateHandlingMode ??
